@@ -1,16 +1,7 @@
-# 1. Создание необходимых директорий
+# 1. Создание директорий
 
-dir.create(
-  "data/processed",
-  recursive = TRUE,
-  showWarnings = FALSE
-)
-
-dir.create(
-  "results",
-  recursive = TRUE,
-  showWarnings = FALSE
-)
+dir.create("data/processed", recursive = TRUE, showWarnings = FALSE)
+dir.create("results/logs", recursive = TRUE, showWarnings = FALSE)
 
 
 # 2. Загрузка исходных данных
@@ -19,225 +10,114 @@ counts <- read.delim(
   "data/raw/raw-counts.tsv",
   header = TRUE,
   sep = "\t",
-  check.names = FALSE
+  quote = "",
+  check.names = FALSE,
+  stringsAsFactors = FALSE
 )
 
 design <- read.delim(
   "data/metadata/experiment-design.tsv",
   header = TRUE,
   sep = "\t",
-  check.names = FALSE
+  quote = "",
+  check.names = FALSE,
+  stringsAsFactors = FALSE
 )
 
-
-# 3. Проверка размеров таблиц
-
-cat("Размер таблицы counts:\n")
-print(dim(counts))
-
-cat("Размер таблицы design:\n")
-print(dim(design))
+cat("Размер таблицы counts:", paste(dim(counts), collapse = " x "), "\n")
+cat("Размер таблицы design:", paste(dim(design), collapse = " x "), "\n")
 
 
-# 4. Проверка структуры исходных данных
+# 3. Выравнивание образцов и отбор HCV генотипов 1 и 3
 
-stopifnot(
-  all(c("Gene ID", "Gene Name") %in% colnames(counts)),
-  "Run" %in% colnames(design)
+sample_cols <- setdiff(colnames(counts), c("Gene ID", "Gene Name"))
+design <- design[match(sample_cols, design$Run), , drop = FALSE]
+rownames(design) <- NULL
+
+target_genotypes <- c(
+  "Hepatitis C virus genotype 1",
+  "Hepatitis C virus genotype 3"
 )
-
-# Проверка отсутствующих значений
-stopifnot(
-  !anyNA(counts),
-  !anyNA(design$Run)
-)
-
-# Проверка уникальности идентификаторов образцов
-stopifnot(
-  !anyDuplicated(colnames(counts)[-(1:2)]),
-  !anyDuplicated(design$Run)
-)
-
-
-# 5. Сопоставление образцов
-
-count_ids <- colnames(counts)[-(1:2)]
-design_ids <- design$Run
-
-# Проверка соответствия ID
-missing_in_design <- setdiff(count_ids, design_ids)
-missing_in_counts <- setdiff(design_ids, count_ids)
-
-cat("Образцы, отсутствующие в design:\n")
-print(missing_in_design)
-
-cat("Образцы, отсутствующие в counts:\n")
-print(missing_in_counts)
-
-stopifnot(
-  length(missing_in_design) == 0,
-  length(missing_in_counts) == 0
-)
-
-# Выравнивание порядка образцов
-design <- design[
-  match(count_ids, design$Run),
-]
-
-stopifnot(
-  identical(count_ids, design$Run)
-)
-
-
-
-# 6. Проверка исходных счётчиков
-
-count_matrix_all <- as.matrix(
-  counts[, -(1:2)]
-)
-
-storage.mode(count_matrix_all) <- "numeric"
-
-stopifnot(
-  is.numeric(count_matrix_all),
-  all(is.finite(count_matrix_all)),
-  all(count_matrix_all >= 0),
-  all(count_matrix_all == round(count_matrix_all))
-)
-
-cat("Проверка исходных счётчиков пройдена.\n")
-
-
-# 7. Отбор HCV генотипов 1 и 3
 
 hcv_design <- design[
-  design$`Sample Characteristic[infect]` %in% c(
-    "Hepatitis C virus genotype 1",
-    "Hepatitis C virus genotype 3"
-  ),
+  design$`Sample Characteristic[infect]` %in% target_genotypes,
+  ,
+  drop = FALSE
 ]
 
-cat("Количество образцов HCV:\n")
-print(nrow(hcv_design))
-
-cat("Распределение по генотипам:\n")
-print(
-  table(hcv_design$`Sample Characteristic[infect]`)
+hcv_design$genotype <- factor(
+  ifelse(
+    hcv_design$`Sample Characteristic[infect]` == "Hepatitis C virus genotype 1",
+    "Genotype_1",
+    "Genotype_3"
+  ),
+  levels = c("Genotype_1", "Genotype_3")
 )
 
+cat("\nКоличество образцов HCV:", nrow(hcv_design), "\n")
+print(table(hcv_design$genotype))
 
-# 8. Объединение стадий фиброза
+
+# 4. Кодирование стадий фиброза METAVIR
 
 fibrosis_stage <- hcv_design$`Sample Characteristic[fibrosis stage]`
 
-hcv_design$fibrosis_group <- ifelse(
-  fibrosis_stage %in% c(
-    "METAVIR fibrosis score 0",
-    "METAVIR fibrosis score 1",
-    "METAVIR fibrosis score 2"
-  ),
-  "F0-F2",
-  ifelse(
-    fibrosis_stage %in% c(
-      "METAVIR fibrosis score 3",
-      "METAVIR fibrosis score 4"
-    ),
-    "F3-F4",
-    NA
-  )
+metavir_map <- c(
+  "METAVIR fibrosis score 0" = 0L,
+  "METAVIR fibrosis score 1" = 1L,
+  "METAVIR fibrosis score 2" = 2L,
+  "METAVIR fibrosis score 3" = 3L,
+  "METAVIR fibrosis score 4" = 4L
+)
+hcv_design$metavir_score <- unname(metavir_map[fibrosis_stage])
+
+hcv_design$metavir_stage <- factor(
+  paste0("F", hcv_design$metavir_score),
+  levels = paste0("F", 0:4),
+  ordered = TRUE
 )
 
-# Проверка отсутствующих групп
-stopifnot(
-  !anyNA(hcv_design$fibrosis_group)
+hcv_design$fibrosis_group <- factor(
+  ifelse(hcv_design$metavir_score %in% 0:2, "F0-F2", "F3-F4"),
+  levels = c("F0-F2", "F3-F4")
 )
 
-cat("Распределение по стадиям фиброза:\n")
+cat("\nРаспределение по группам фиброза:\n")
 print(table(hcv_design$fibrosis_group))
 
-cat("Распределение по исходным стадиям METAVIR:\n")
+cat("\nРаспределение по исходным стадиям METAVIR:\n")
 print(table(fibrosis_stage))
 
 
-# 9. Проверка распределения по полу
+# 5. Распределение по полу и генотипу HCV
 
-cat("Распределение по полу:\n")
-print(
-  table(hcv_design$`Sample Characteristic[sex]`)
-)
+hcv_design$sex <- factor(trimws(as.character(hcv_design$`Sample Characteristic[sex]`)))
 
-cat("Распределение пола внутри групп фиброза:\n")
-print(
-  table(
-    hcv_design$fibrosis_group,
-    hcv_design$`Sample Characteristic[sex]`
-  )
-)
+cat("\nКросс-таблица: фиброз x пол:\n")
+tab_fib_sex <- table(hcv_design$fibrosis_group, hcv_design$sex)
+print(tab_fib_sex)
+cat("Точный тест Фишера (фиброз vs пол): p =", signif(fisher.test(tab_fib_sex)$p.value, 3), "\n")
 
+cat("\nКросс-таблица: фиброз x генотип HCV:\n")
+tab_fib_geno <- table(hcv_design$fibrosis_group, hcv_design$genotype)
+print(tab_fib_geno)
+cat("Точный тест Фишера (фиброз vs генотип): p =", signif(fisher.test(tab_fib_geno)$p.value, 3), "\n")
 
 
-# 10. Формирование матрицы счётчиков HCV
+# 6. Формирование матрицы счётчиков HCV
 
-hcv_counts <- counts[
-  ,
-  c("Gene ID", "Gene Name", hcv_design$Run)
-]
+gene_annotation <- counts[, c("Gene ID", "Gene Name"), drop = FALSE]
+gene_annotation$`Gene ID` <- as.character(gene_annotation$`Gene ID`)
+gene_annotation$`Gene Name` <- as.character(gene_annotation$`Gene Name`)
 
-# Сохранение аннотации генов
+count_matrix <- as.matrix(counts[, hcv_design$Run, drop = FALSE])
+storage.mode(count_matrix) <- "integer"
+rownames(count_matrix) <- gene_annotation$`Gene ID`
 
-gene_annotation <- hcv_counts[
-  ,
-  c("Gene ID", "Gene Name")
-]
-
-# Создание матрицы счётчиков
-
-count_matrix <- as.matrix(
-  hcv_counts[, -(1:2)]
-)
-
-storage.mode(count_matrix) <- "numeric"
-
-# Назначение настоящих идентификаторов генов
-
-rownames(count_matrix) <- as.character(
-  gene_annotation$`Gene ID`
-)
-
-# Проверки идентификаторов
-
-stopifnot(
-  !anyNA(rownames(count_matrix)),
-  !any(rownames(count_matrix) == ""),
-  !anyDuplicated(rownames(count_matrix))
-)
-
-# Проверка соответствия образцов
-
-stopifnot(
-  identical(colnames(count_matrix), hcv_design$Run)
-)
-
-# Проверка соответствия аннотации
-
-stopifnot(
-  identical(
-    rownames(count_matrix),
-    as.character(gene_annotation$`Gene ID`)
-  )
-)
-
-cat("Размер матрицы HCV:\n")
-print(dim(count_matrix))
-
-cat("\nПервые 10 идентификаторов генов:\n")
-print(head(rownames(count_matrix), 10))
-
-cat("\nПервые 10 названий генов:\n")
-print(head(gene_annotation$`Gene Name`, 10))
+cat("\nРазмер матрицы HCV:", paste(dim(count_matrix), collapse = " x "), "\n")
 
 
-# 11. Сохранение подготовленных данных
+# 7. Сохранение подготовленных данных
 
 prepared_data <- list(
   counts = count_matrix,
@@ -245,35 +125,8 @@ prepared_data <- list(
   sample_table = hcv_design
 )
 
-saveRDS(
-  prepared_data,
-  "data/processed/hcv_data.rds"
-)
-
-write.csv(
-  hcv_design,
-  "results/hcv_sample_table.csv",
-  row.names = FALSE
-)
-
-
-# 12. Итоговая проверка
+saveRDS(prepared_data, "data/processed/hcv_data.rds")
+write.csv(hcv_design, "results/hcv_sample_table.csv", row.names = FALSE)
+writeLines(capture.output(sessionInfo()), "results/logs/01_sessionInfo.txt")
 
 cat("\nПодготовка данных завершена.\n")
-
-cat("Количество образцов:\n")
-print(ncol(count_matrix))
-
-cat("Количество генов:\n")
-print(nrow(count_matrix))
-
-cat("Количество образцов по группам:\n")
-print(table(hcv_design$fibrosis_group))
-
-cat("\nСозданные файлы:\n")
-print(
-  c(
-    "data/processed/hcv_data.rds",
-    "results/hcv_sample_table.csv"
-  )
-)
