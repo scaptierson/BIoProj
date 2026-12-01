@@ -2,543 +2,286 @@
 
 library(edgeR)
 library(ggplot2)
+library(ggrepel)
+library(pheatmap)
+library(RColorBrewer)
+
+dir.create("results/qc_plots", showWarnings = FALSE, recursive = TRUE)
+dir.create("results/logs", showWarnings = FALSE, recursive = TRUE)
+
+pal_fibrosis <- c("F0-F2" = "#2B6CB0", "F3-F4" = "#C53030")
+pal_genotype <- c("Genotype_1" = "#2F855A", "Genotype_3" = "#D69E2E")
 
 
-# 2. Создание директории результатов
+# 2. Загрузка подготовленных данных
 
-dir.create(
-  "results",
-  showWarnings = FALSE,
-  recursive = TRUE
-)
+prepared_data <- readRDS("data/processed/hcv_data.rds")
 
-
-# 3. Загрузка подготовленных данных
-
-prepared_data <- readRDS(
-  "data/processed/hcv_data.rds"
-)
-
-count_matrix <- prepared_data$counts
+count_matrix    <- prepared_data$counts
 gene_annotation <- prepared_data$gene_annotation
-sample_table <- prepared_data$sample_table
+sample_table    <- prepared_data$sample_table
+
+sample_table$fibrosis_group <- factor(sample_table$fibrosis_group, levels = c("F0-F2", "F3-F4"))
+sample_table$sex            <- factor(sample_table$sex)
+sample_table$genotype       <- factor(sample_table$genotype, levels = c("Genotype_1", "Genotype_3"))
+
+design_formula <- ~ sex + genotype + fibrosis_group
+design_matrix  <- model.matrix(design_formula, data = sample_table)
 
 
-# 4. Проверка загруженных данных
-
-stopifnot(
-  identical(
-    colnames(count_matrix),
-    sample_table$Run
-  )
-)
-
-stopifnot(
-  all(count_matrix >= 0),
-  all(count_matrix == round(count_matrix)),
-  !anyNA(count_matrix)
-)
-
-cat("Размер матрицы счётчиков:\n")
-print(dim(count_matrix))
-
-
-# 5. Подготовка групп
-
-sample_table$fibrosis_group <- factor(
-  sample_table$fibrosis_group,
-  levels = c("F0-F2", "F3-F4")
-)
-
-sample_table$sex <- factor(
-  sample_table$`Sample Characteristic[sex]`
-)
-
-
-# 6. Создание объекта DGEList
+# 3. Создание объекта DGEList и первичные метрики качества
 
 y <- DGEList(
-  counts = count_matrix,
-  group = sample_table$fibrosis_group
+  counts  = count_matrix,
+  samples = sample_table,
+  group   = sample_table$fibrosis_group
 )
 
-
-# 7. Первичные показатели качества
-
-library_size <- colSums(y$counts)
-
-zero_fraction <- colMeans(
-  y$counts == 0
-)
+library_size   <- colSums(y$counts)
+zero_fraction  <- colMeans(y$counts == 0)
+detected_genes <- colSums(y$counts > 0)
 
 qc_metrics <- data.frame(
-  Run = colnames(y),
-  Library_Size = library_size,
+  Run                   = colnames(y),
+  Fibrosis              = sample_table$fibrosis_group,
+  Sex                   = sample_table$sex,
+  Genotype              = sample_table$genotype,
+  Library_Size          = library_size,
   Library_Size_Millions = library_size / 1e6,
-  Zero_Fraction = zero_fraction
+  Detected_Genes        = detected_genes,
+  Zero_Fraction         = zero_fraction,
+  stringsAsFactors      = FALSE
 )
 
-cat("\nРазмер библиотек:\n")
+cat("\nРазмер библиотек (риды):\n")
 print(summary(qc_metrics$Library_Size))
 
 cat("\nДоля нулевых значений:\n")
 print(summary(qc_metrics$Zero_Fraction))
 
+qc_metrics_ordered <- qc_metrics[order(qc_metrics$Library_Size_Millions), ]
+qc_metrics_ordered$Run <- factor(qc_metrics_ordered$Run, levels = qc_metrics_ordered$Run)
 
-# 8. Фильтрация низкоэкспрессируемых генов
+lib_plot <- ggplot(qc_metrics_ordered, aes(x = Run, y = Library_Size_Millions, fill = Fibrosis)) +
+  geom_col(width = 0.8, alpha = 0.9) +
+  geom_hline(yintercept = median(qc_metrics$Library_Size_Millions), linetype = "dashed", color = "grey30") +
+  scale_fill_manual(values = pal_fibrosis) +
+  labs(
+    title = "Library size distribution across samples",
+    x     = "Samples",
+    y     = "Library size (millions of reads)",
+    fill  = "Fibrosis"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7))
 
-keep_genes <- filterByExpr(
-  y,
-  group = sample_table$fibrosis_group
-)
+ggsave("results/qc_plots/library_sizes.png", lib_plot, width = 10, height = 5.5, dpi = 300)
 
-cat("\nКоличество генов до фильтрации:\n")
-print(nrow(y))
 
-cat("Количество генов после фильтрации:\n")
-print(sum(keep_genes))
+# 4. Фильтрация генов и TMM-нормализация
 
-cat("Удалено генов:\n")
-print(sum(!keep_genes))
+keep_genes <- filterByExpr(y, design = design_matrix)
+
+cat("\nКоличество генов до фильтрации:", nrow(y), "\n")
+cat("Количество генов после фильтрации:", sum(keep_genes), "\n")
 
 y <- y[keep_genes, , keep.lib.sizes = FALSE]
+y <- calcNormFactors(y, method = "TMM")
+qc_metrics$TMM_Norm_Factor <- y$samples$norm.factors
+
+log_cpm <- cpm(y, log = TRUE, prior.count = 2)
 
 
-# 9. TMM-нормализация
+# 5. Распределение экспрессии (Boxplot и Density)
 
-y <- normLibSizes(
-  y,
-  method = "TMM"
+log_cpm_long <- stack(as.data.frame(log_cpm))
+colnames(log_cpm_long) <- c("Log_CPM", "Run")
+log_cpm_long$Run <- as.character(log_cpm_long$Run)
+log_cpm_long$Fibrosis <- sample_table$fibrosis_group[match(log_cpm_long$Run, sample_table$Run)]
+
+order_runs <- sample_table$Run[order(sample_table$fibrosis_group, sample_table$Run)]
+log_cpm_long$Run <- factor(log_cpm_long$Run, levels = order_runs)
+
+boxplot_expr <- ggplot(log_cpm_long, aes(x = Run, y = Log_CPM, fill = Fibrosis)) +
+  geom_boxplot(outlier.shape = NA, linewidth = 0.35, alpha = 0.85) +
+  scale_fill_manual(values = pal_fibrosis) +
+  labs(
+    title = "Expression distribution after TMM normalization",
+    x     = "Samples",
+    y     = "log2-CPM",
+    fill  = "Fibrosis"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 7))
+
+ggsave("results/qc_plots/log_cpm_distribution.png", boxplot_expr, width = 11, height = 6, dpi = 300)
+
+density_plot <- ggplot(log_cpm_long, aes(x = Log_CPM, group = Run, color = Fibrosis)) +
+  geom_density(alpha = 0.35, linewidth = 0.45) +
+  scale_color_manual(values = pal_fibrosis) +
+  labs(
+    title = "Expression density profiles after TMM normalization",
+    x     = "log2-CPM",
+    y     = "Density",
+    color = "Fibrosis"
+  ) +
+  theme_classic(base_size = 12)
+
+ggsave("results/qc_plots/log_cpm_density.png", density_plot, width = 9, height = 6, dpi = 300)
+
+
+# 6. Анализ главных компонент (PCA)
+
+pca <- prcomp(t(log_cpm), center = TRUE, scale. = FALSE)
+pca_variance <- (pca$sdev^2 / sum(pca$sdev^2)) * 100
+
+cat("\nДоля объяснённой дисперсии (PC1-PC5, %):\n")
+print(round(pca_variance[1:5], 2))
+
+scree_df <- data.frame(
+  PC       = factor(paste0("PC", 1:10), levels = paste0("PC", 1:10)),
+  Variance = pca_variance[1:10]
 )
 
-cat("\nTMM normalization factors:\n")
-print(y$samples$norm.factors)
+scree_plot <- ggplot(scree_df, aes(x = PC, y = Variance)) +
+  geom_col(fill = "#2B6CB0", width = 0.65, alpha = 0.85) +
+  geom_text(aes(label = sprintf("%.1f%%", Variance)), vjust = -0.4, size = 3.2) +
+  ylim(0, max(scree_df$Variance) * 1.18) +
+  labs(title = "PCA scree plot", x = "Principal Component", y = "Variance explained (%)") +
+  theme_classic(base_size = 12)
+
+ggsave("results/qc_plots/pca_scree_plot.png", scree_plot, width = 8, height = 5, dpi = 300)
 
 
-# 10. Расчёт log-CPM
+# 7. Поиск потенциальных выбросов (корреляция и PCA 3*MAD)
 
-log_cpm <- cpm(
-  y,
-  log = TRUE,
-  prior.count = 2
+sample_cor <- cor(log_cpm, method = "pearson")
+cor_no_diag <- sample_cor
+diag(cor_no_diag) <- NA_real_
+
+median_correlation    <- apply(cor_no_diag, 2, median, na.rm = TRUE)
+correlation_threshold <- median(median_correlation) - 3 * mad(median_correlation)
+correlation_outlier   <- median_correlation < correlation_threshold
+
+pc1_z <- ave(pca$x[, 1], sample_table$fibrosis_group, FUN = function(x) abs(x - median(x)) / mad(x))
+pc2_z <- ave(pca$x[, 2], sample_table$fibrosis_group, FUN = function(x) abs(x - median(x)) / mad(x))
+
+pc1_group_outlier <- pc1_z > 3
+pc2_group_outlier <- pc2_z > 3
+
+outlier_details <- data.frame(
+  Run                 = colnames(log_cpm),
+  Fibrosis            = qc_metrics$Fibrosis,
+  Sex                 = qc_metrics$Sex,
+  Genotype            = qc_metrics$Genotype,
+  Library_Size        = qc_metrics$Library_Size,
+  Zero_Fraction       = qc_metrics$Zero_Fraction,
+  TMM_Norm_Factor     = qc_metrics$TMM_Norm_Factor,
+  Median_Correlation  = median_correlation,
+  Correlation_Outlier = correlation_outlier,
+  PC1_Group_Outlier   = pc1_group_outlier,
+  PC2_Group_Outlier   = pc2_group_outlier,
+  Potential_Outlier   = correlation_outlier | pc1_group_outlier | pc2_group_outlier,
+  stringsAsFactors    = FALSE
 )
 
+outlier_details_sorted <- outlier_details[order(outlier_details$Potential_Outlier, decreasing = TRUE), ]
+write.csv(outlier_details_sorted, "results/outlier_details.csv", row.names = FALSE)
 
-# 11. График распределения экспрессии
+excluded_samples <- outlier_details$Run[outlier_details$Potential_Outlier]
+cat("\nПотенциальные выбросы:", paste(excluded_samples, collapse = ", "), "\n")
 
-png(
-  "results/log_cpm_distribution.png",
-  width = 1200,
-  height = 800,
-  res = 120
+
+# 8. Визуализация PCA и тепловая карта корреляций
+
+pca_data <- data.frame(
+  Run                   = rownames(pca$x),
+  PC1                   = pca$x[, 1],
+  PC2                   = pca$x[, 2],
+  Fibrosis              = sample_table$fibrosis_group,
+  Sex                   = sample_table$sex,
+  Genotype              = sample_table$genotype,
+  Library_Size_Millions = qc_metrics$Library_Size_Millions,
+  Potential_Outlier     = outlier_details$Potential_Outlier,
+  stringsAsFactors      = FALSE
 )
 
-boxplot(
-  log_cpm,
-  las = 2,
-  outline = FALSE,
-  main = "Log-CPM distribution after TMM normalization",
-  xlab = "Samples",
-  ylab = "Log-CPM"
+p_pca_fib <- ggplot(pca_data, aes(x = PC1, y = PC2, color = Fibrosis)) +
+  geom_point(size = 3, alpha = 0.85) +
+  stat_ellipse(level = 0.95, linetype = "dashed", linewidth = 0.5, show.legend = FALSE) +
+  scale_color_manual(values = pal_fibrosis) +
+  labs(
+    title = "PCA by fibrosis stage",
+    x     = sprintf("PC1 (%.2f%%)", pca_variance[1]),
+    y     = sprintf("PC2 (%.2f%%)", pca_variance[2]),
+    color = "Fibrosis stage"
+  ) +
+  theme_classic(base_size = 12)
+
+ggsave("results/qc_plots/pca_fibrosis.png", p_pca_fib, width = 8.5, height = 6.5, dpi = 300)
+
+p_pca_sex <- ggplot(pca_data, aes(x = PC1, y = PC2, color = Sex)) +
+  geom_point(size = 3, alpha = 0.85) +
+  labs(
+    title = "PCA by biological sex",
+    x     = sprintf("PC1 (%.2f%%)", pca_variance[1]),
+    y     = sprintf("PC2 (%.2f%%)", pca_variance[2]),
+    color = "Sex"
+  ) +
+  theme_classic(base_size = 12)
+
+ggsave("results/qc_plots/pca_sex.png", p_pca_sex, width = 8.5, height = 6.5, dpi = 300)
+
+p_pca_geno <- ggplot(pca_data, aes(x = PC1, y = PC2, color = Genotype)) +
+  geom_point(size = 3, alpha = 0.85) +
+  scale_color_manual(values = pal_genotype) +
+  labs(
+    title = "PCA by HCV genotype",
+    x     = sprintf("PC1 (%.2f%%)", pca_variance[1]),
+    y     = sprintf("PC2 (%.2f%%)", pca_variance[2]),
+    color = "HCV genotype"
+  ) +
+  theme_classic(base_size = 12)
+
+ggsave("results/qc_plots/pca_genotype.png", p_pca_geno, width = 8.5, height = 6.5, dpi = 300)
+
+cor_annot <- data.frame(
+  Fibrosis  = sample_table$fibrosis_group,
+  Sex       = sample_table$sex,
+  Genotype  = sample_table$genotype,
+  row.names = sample_table$Run
 )
 
+png("results/qc_plots/sample_correlation_heatmap.png", width = 2200, height = 2000, res = 220)
+pheatmap(
+  sample_cor,
+  annotation_col    = cor_annot,
+  annotation_row    = cor_annot,
+  annotation_colors = list(Fibrosis = pal_fibrosis, Genotype = pal_genotype),
+  color             = colorRampPalette(brewer.pal(9, "YlGnBu"))(100),
+  fontsize          = 8,
+  main              = "Sample-to-sample Pearson correlation (log2-CPM)"
+)
 dev.off()
 
 
-# 12. График плотности распределения
+# 9. Сохранение результатов QC
 
-log_cpm_df <- as.data.frame(log_cpm)
-
-log_cpm_long <- stack(log_cpm_df)
-
-colnames(log_cpm_long) <- c(
-  "Log_CPM",
-  "Sample"
-)
-
-density_plot <- ggplot(
-  log_cpm_long,
-  aes(
-    x = Log_CPM,
-    group = Sample
-  )
-) +
-  geom_density(
-    alpha = 0.15
-  ) +
-  labs(
-    title = "Expression density after TMM normalization",
-    x = "Log-CPM",
-    y = "Density"
-  ) +
-  theme_minimal()
-
-ggsave(
-  "results/log_cpm_density.png",
-  density_plot,
-  width = 10,
-  height = 7,
-  dpi = 300
-)
-
-
-# 13. PCA
-
-pca <- prcomp(
-  t(log_cpm),
-  center = TRUE,
-  scale. = FALSE
-)
-
-pca_variance <- pca$sdev^2 /
-  sum(pca$sdev^2) * 100
-
-cat("\nДоля объяснённой дисперсии:\n")
-print(round(pca_variance[1:5], 2))
-
-
-# 14. Подготовка данных PCA
-
-pca_data <- data.frame(
-  Run = rownames(pca$x),
-  PC1 = pca$x[, 1],
-  PC2 = pca$x[, 2]
-)
-
-pca_data <- merge(
-  pca_data,
-  sample_table,
-  by.x = "Run",
-  by.y = "Run",
-  sort = FALSE
-)
-
-
-# 15. PCA по стадиям фиброза
-
-pca_fibrosis <- ggplot(
-  pca_data,
-  aes(
-    x = PC1,
-    y = PC2,
-    color = fibrosis_group
-  )
-) +
-  geom_point(
-    size = 3,
-    alpha = 0.8
-  ) +
-  labs(
-    title = "PCA by fibrosis stage",
-    x = paste0(
-      "PC1 (",
-      round(pca_variance[1], 2),
-      "%)"
-    ),
-    y = paste0(
-      "PC2 (",
-      round(pca_variance[2], 2),
-      "%)"
-    ),
-    color = "Fibrosis"
-  ) +
-  theme_minimal()
-
-ggsave(
-  "results/pca_fibrosis.png",
-  pca_fibrosis,
-  width = 9,
-  height = 7,
-  dpi = 300
-)
-
-
-# 16. PCA по полу
-
-pca_sex <- ggplot(
-  pca_data,
-  aes(
-    x = PC1,
-    y = PC2,
-    color = sex
-  )
-) +
-  geom_point(
-    size = 3,
-    alpha = 0.8
-  ) +
-  labs(
-    title = "PCA by sex",
-    x = paste0(
-      "PC1 (",
-      round(pca_variance[1], 2),
-      "%)"
-    ),
-    y = paste0(
-      "PC2 (",
-      round(pca_variance[2], 2),
-      "%)"
-    ),
-    color = "Sex"
-  ) +
-  theme_minimal()
-
-ggsave(
-  "results/pca_sex.png",
-  pca_sex,
-  width = 9,
-  height = 7,
-  dpi = 300
-)
-
-
-
-# 17. Поиск потенциальных выбросов
-
-# 17.1. Корреляция между образцами
-
-sample_cor <- cor(
-  log_cpm,
-  method = "pearson"
-)
-
-median_correlation <- apply(
-  sample_cor,
-  2,
-  function(x) median(x[x < 1])
-)
-
-correlation_threshold <- median(
-  median_correlation
-) - 3 * mad(median_correlation)
-
-correlation_outlier <- (
-  median_correlation < correlation_threshold
-)
-
-
-# 17.2. Отклонения по PCA
-
-pc1_deviation <- abs(
-  pca$x[, 1] - median(pca$x[, 1])
-)
-
-pc2_deviation <- abs(
-  pca$x[, 2] - median(pca$x[, 2])
-)
-
-pc1_threshold <- 3 * mad(pca$x[, 1])
-pc2_threshold <- 3 * mad(pca$x[, 2])
-
-pc1_outlier <- pc1_deviation > pc1_threshold
-pc2_outlier <- pc2_deviation > pc2_threshold
-
-
-# 17.3. Объединение результатов
-
-outlier_details <- data.frame(
-  Run = colnames(log_cpm),
-  Median_Correlation = median_correlation,
-  Correlation_Outlier = correlation_outlier,
-  PC1_Outlier = pc1_outlier,
-  PC2_Outlier = pc2_outlier
-)
-
-outlier_details$Potential_Outlier <- (
-  outlier_details$Correlation_Outlier |
-    outlier_details$PC1_Outlier |
-    outlier_details$PC2_Outlier
-)
-
-# Добавление характеристик образцов
-outlier_details <- merge(
-  outlier_details,
-  qc_metrics,
-  by = "Run",
-  sort = FALSE
-)
-
-outlier_details <- merge(
-  outlier_details,
-  sample_table[
-    ,
-    c("Run", "fibrosis_group", "Sample Characteristic[sex]")
-  ],
-  by = "Run",
-  sort = FALSE
-)
-
-# Итоговая таблица
-outlier_details <- outlier_details[
-  order(
-    outlier_details$Potential_Outlier,
-    decreasing = TRUE
-  ),
-]
-
-cat("\nПричины обнаружения потенциальных выбросов:\n")
-
-print(
-  outlier_details[
-    outlier_details$Potential_Outlier,
-    c(
-      "Run",
-      "Library_Size",
-      "Zero_Fraction",
-      "Median_Correlation",
-      "Correlation_Outlier",
-      "PC1_Outlier",
-      "PC2_Outlier",
-      "fibrosis_group",
-      "Sample Characteristic[sex]"
-    )
-  ]
-)
-
-# Сохранение подробной таблицы
-write.csv(
-  outlier_details,
-  "results/outlier_details.csv",
-  row.names = FALSE
-)
-
-# Список потенциальных выбросов
-excluded_samples <- outlier_details$Run[
-  outlier_details$Potential_Outlier
-]
-
-
-
-# 18. PCA без потенциальных выбросов
-
-# Получаем список образцов, отмеченных алгоритмом
-excluded_samples <- outlier_details$Run[
-  outlier_details$Potential_Outlier
-]
-
-cat("\nКоличество потенциальных выбросов:\n")
-print(length(excluded_samples))
-
-cat("\nСписок потенциальных выбросов:\n")
-print(excluded_samples)
-
-# Выбираем образцы, которые не попали в список
-keep_samples <- !colnames(log_cpm) %in% excluded_samples
-
-if (sum(keep_samples) >= 3) {
-  
-  log_cpm_filtered <- log_cpm[
-    ,
-    keep_samples,
-    drop = FALSE
-  ]
-  
-  pca_no_outliers <- prcomp(
-    t(log_cpm_filtered),
-    center = TRUE,
-    scale. = FALSE
-  )
-  
-  pca_no_outliers_variance <- (
-    pca_no_outliers$sdev^2 /
-      sum(pca_no_outliers$sdev^2)
-  ) * 100
-  
-  pca_no_outliers_data <- data.frame(
-    Run = rownames(pca_no_outliers$x),
-    PC1 = pca_no_outliers$x[, 1],
-    PC2 = pca_no_outliers$x[, 2]
-  )
-  
-  pca_no_outliers_data <- merge(
-    pca_no_outliers_data,
-    sample_table,
-    by = "Run",
-    sort = FALSE
-  )
-  
-  pca_no_outliers_plot <- ggplot(
-    pca_no_outliers_data,
-    aes(
-      x = PC1,
-      y = PC2,
-      color = fibrosis_group
-    )
-  ) +
-    geom_point(
-      size = 3,
-      alpha = 0.8
-    ) +
-    labs(
-      title = "PCA without potential outliers",
-      x = paste0(
-        "PC1 (",
-        round(pca_no_outliers_variance[1], 2),
-        "%)"
-      ),
-      y = paste0(
-        "PC2 (",
-        round(pca_no_outliers_variance[2], 2),
-        "%)"
-      ),
-      color = "Fibrosis"
-    ) +
-    theme_minimal()
-  
-  ggsave(
-    "results/pca_without_outliers.png",
-    pca_no_outliers_plot,
-    width = 9,
-    height = 7,
-    dpi = 300
-  )
-  
-} else {
-  
-  warning(
-    "Недостаточно образцов для PCA без потенциальных выбросов."
-  )
-  
-}
-
-
-# 19. Сохранение QC-метрик
-
-write.csv(
-  qc_metrics,
-  "results/qc_metrics.csv",
-  row.names = FALSE
-)
-
-
-# 20. Сохранение результатов нормализации
+write.csv(qc_metrics, "results/qc_metrics.csv", row.names = FALSE)
 
 saveRDS(
   list(
-    dge = y,
-    log_cpm = log_cpm,
-    pca = pca,
-    qc_metrics = qc_metrics,
+    dge                = y,
+    keep_genes         = keep_genes,
+    design_formula     = design_formula,
+    log_cpm            = log_cpm,
+    pca                = pca,
+    qc_metrics         = qc_metrics,
+    outlier_details    = outlier_details_sorted,
     potential_outliers = excluded_samples
   ),
   "data/processed/qc_results.rds"
 )
 
-
-# 21. Итог
-
+writeLines(capture.output(sessionInfo()), "results/logs/02_sessionInfo.txt")
 cat("\nКонтроль качества завершён.\n")
-
-cat("Генов после фильтрации:\n")
-print(nrow(log_cpm))
-
-cat("Образцов:\n")
-print(ncol(log_cpm))
-
-cat("Потенциальных выбросов:\n")
-print(length(excluded_samples))
-
-cat("\nСозданные файлы:\n")
-print(
-  list.files("results")
-)
